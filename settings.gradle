@@ -1,0 +1,3 @@
+rootProject.name = 'ati-platform'
+include 'ati-backend'
+include 'ati-agent'

@@ -1,0 +1,147 @@
+version: '3.9'
+
+# ATI Platform — Local Development Stack
+# Start everything: docker-compose up -d
+# View logs:        docker-compose logs -f ati-backend
+# Stop everything:  docker-compose down
+
+services:
+
+  # ── PostgreSQL ────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: ati-postgres
+    environment:
+      POSTGRES_DB:       ati_db
+      POSTGRES_USER:     ati
+      POSTGRES_PASSWORD: ati_secret
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ati -d ati_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Redis ─────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: ati-redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # ── OpenTelemetry Collector ───────────────────────────────
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.98.0
+    container_name: ati-otel-collector
+    command: ["--config=/etc/otel-collector-config.yaml"]
+    volumes:
+      - ./docker/otel-collector-config.yaml:/etc/otel-collector-config.yaml:ro
+    ports:
+      - "4317:4317"    # OTLP gRPC
+      - "4318:4318"    # OTLP HTTP
+      - "8888:8888"    # Collector metrics
+    depends_on:
+      - prometheus
+
+  # ── Prometheus ────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.51.0
+    container_name: ati-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./docker/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+
+  # ── Grafana ───────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:10.4.0
+    container_name: ati-grafana
+    ports:
+      - "3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./docker/grafana/provisioning:/etc/grafana/provisioning:ro
+    depends_on:
+      - prometheus
+
+  # ── ATI Backend ───────────────────────────────────────────
+  ati-backend:
+    build:
+      context: ./ati-backend
+      dockerfile: Dockerfile
+    container_name: ati-backend
+    ports:
+      - "8080:8080"
+    environment:
+      DB_URL:             jdbc:postgresql://postgres:5432/ati_db
+      DB_USER:            ati
+      DB_PASS:            ati_secret
+      REDIS_HOST:         redis
+      REDIS_PORT:         6379
+      OTEL_ENDPOINT:      http://otel-collector:4317
+      CLAUDE_API_KEY:     ${CLAUDE_API_KEY:-}
+      GITHUB_APP_ID:      ${GITHUB_APP_ID:-}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+      GITHUB_INSTALLATION_ID: ${GITHUB_INSTALLATION_ID:-}
+      GITHUB_PRIVATE_KEY_PATH: /run/secrets/github_private_key
+      WORKSPACE_ROOT:     /tmp/ati-workspaces
+      JAVA_OPTS: >
+        -Xms512m -Xmx1g
+        -XX:+UseG1GC
+        -Dotel.service.name=ati-backend
+        -Dotel.exporter.otlp.endpoint=http://otel-collector:4317
+    secrets:
+      - github_private_key
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8080/api/actuator/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    volumes:
+      - workspaces:/tmp/ati-workspaces
+
+  # ── ATI Frontend ──────────────────────────────────────────
+  ati-frontend:
+    build:
+      context: ./ati-frontend
+      dockerfile: Dockerfile
+    container_name: ati-frontend
+    ports:
+      - "3000:3000"
+    environment:
+      REACT_APP_API_BASE_URL: http://localhost:8080/api
+      REACT_APP_WS_URL:       ws://localhost:8080/api/ws
+    depends_on:
+      - ati-backend
+
+secrets:
+  github_private_key:
+    file: ${GITHUB_PRIVATE_KEY_PATH:-./docker/github-app-private-key.pem}
+
+volumes:
+  postgres-data:
+  redis-data:
+  prometheus-data:
+  grafana-data:
+  workspaces:
